@@ -144,7 +144,9 @@ repository as `kmet/srce`, and `bb.edn` and the `:dev` alias use the sibling
     bb test
     jolt test
 
-The JVM suite uses `clojure -M:test`.
+The JVM test classpath is `clojure -M:test`; it opens a REPL, where you can
+require the test namespaces and run `clojure.test/run-tests`. There is no
+separate JVM test runner equivalent to the `bb`/`jolt` tasks.
 
 ## Quick start
 

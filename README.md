@@ -399,8 +399,9 @@ is the kernel's: it also carries `:parent`, `:runtime`, `:plugin`, `:epoch` and
   resolved until its own reload. It needs a plugin that declares `:update`
   (`(fn [ctx old-config new-config] …)`, `:srce/no-update` otherwise) and an
   `:active` fiber; `:config` validates the new value first, and a throw leaves
-  the fiber as it was, unwinding what the hook registered. A plugin that cannot
-  absorb a change is `restart!`.
+  the fiber as it was, unwinding what the hook registered. The hook cannot
+  replace the value the fiber already provides (it may mutate state it holds,
+  such as an atom-backed value); replacing a provided service is `restart!`.
 - `(srce/dispose-plugin! ctx source)` ends every fiber of one source.
 - `(srce/dispose-subtree! ctx)` ends every fiber under a ctx, children first.
   Both answer the same `{:disposed n :failed […] :undoing […]}` aggregate as
@@ -408,7 +409,8 @@ is the kernel's: it also carries `:parent`, `:runtime`, `:plugin`, `:epoch` and
 - `(srce/settle! ctx)` applies pending provider changes and answers
   `{:rounds n}` (the fixpoint rounds that call ran).
 - `(srce/runtimes ctx)` lists the plugin runtimes in mount order;
-  `(srce/runtime ctx source)` / `(srce/runtime? ctx source)` ask about one.
+  `(srce/runtime ctx source)` / `(srce/runtime? ctx source)` ask about one. A
+  runtime is keyed by the resolved source, so keyword aliases share it.
 
 Disposal axes stay distinct: the **fiber** (`dispose!`), an **effect** (its
 disposer), the **ctx subtree** (`dispose-subtree!`) and the **plugin**
@@ -452,15 +454,15 @@ in a closure when a service needs one.
 
 ## Threading rule
 
-- The kernel has no lock. Every mutation that runs plugin code — `plugin!`,
-  `restart!`, `update!`, `dispose!`, `dispose-plugin!`, `dispose-subtree!` —
-  stays on the thread that owns the root ctx. A disposer may re-enter the
-  kernel, and a concurrent pass could otherwise remount a dependent mid-teardown.
-- Registrations that only append — `provide!`, `on`/`once`, `effect` on an
-  `:active` or `:starting` fiber — are safe from any thread, but **late**: they
-  record and return, and the owner's next `(srce/settle! ctx)` applies them.
-- The app marshals: plugin work, reloads and approvals are submitted to its
-  loop, which settles at the turn boundary. `(srce/settle! ctx)` is the call.
+- The kernel has no lock. Every kernel mutation runs on the thread that owns
+  the root ctx — mounts, disposals, `settle!`, and registrations (`provide!`,
+  `on`/`once`, `effect`) alike. `provide!` may run dependents synchronously, and
+  registrations append to the fiber's effect list; a foreign-thread call could
+  settle plugin code or race an unwind. The pass flag is a re-entry guard on
+  the owner stack, not a lock.
+- The app marshals: plugin work, reloads, approvals and registrations from any
+  other thread are submitted to its loop, which settles at the turn boundary.
+  `(srce/settle! ctx)` is the call.
 
 Async work is a plugin's own promise, awaited by the app, never by the kernel.
 `apply` is synchronous, and synchronous `apply` is the one cut that is not

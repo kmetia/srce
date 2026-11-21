@@ -56,7 +56,7 @@ decision, tagged `keep` / `deferred` / `never`.
 |---|---|---|
 | namespaces | 10 (`ctx` `reflect` `service` `fiber` `registry` `event` `logger` `awaitable` `utils` `config`) | 4 (`ctx` `fiber` `event` + the public `core`) |
 | kernel lines | ~4k | ~1,480 |
-| conformance | 74 tests generated from 82 matrix rows | 70 contract tests (270 assertions) + the 3 guard tests (§12) |
+| conformance | 74 tests generated from 82 matrix rows | 75 tests (287 assertions): 72 contract tests + the 3 guard tests (§12) |
 | definition of done | Cordis parity | the contracts in §3–§8 |
 | async | awaitables, `inertia`, epochs, drain owner | synchronous kernel, thread rule (§8) |
 
@@ -93,7 +93,7 @@ not a set of modules whose callers each pick their own:
   (:require [kmet.srce.core :as srce]))
 
 (srce/root)                              ; a root ctx — boot holds one, tests build their own
-(srce/root {:base-url "…"})              ; same, with ctx keys merged in (:resolver is read, §6)
+(srce/root {:base-url "…"})              ; same, with app metadata merged in (:resolver is read, §6)
 (srce/extend ctx {:name :agent/7f3a})    ; a child ctx with metadata
 (srce/isolate ctx :tools :llm)           ; a child ctx that is a realm for those names
 (srce/inside? child ctx)                 ; is child in ctx's subtree? (inclusive)
@@ -146,9 +146,10 @@ and passes it down, a test builds its own, and the root-owned state (runtimes,
 mounted fibers, the uid counter, the pass flag, the change set) lives in one
 shared `:kernel` map that every child inherits — the atoms are references, so
 two roots never see each other, no kernel state is process-global, and no ctx
-needs a pointer back to the root. An optional map is merged into the ctx as-is,
-which is how boot sets `:base-url` and `:resolver` (§2); the kernel reads the
-resolver only when a plugin source is a keyword (§6).
+needs a pointer back to the root. An optional map is merged into the ctx as-is
+as app metadata; the one key the kernel reads is `:resolver` (§2), and only
+when a plugin source is a keyword. Other keys (for example `:base-url`) are
+carried for the app and never interpreted by the kernel.
 
 Two public names shadow `clojure.core` — `get` and `extend` — so the kernel's
 own namespaces carry `(:refer-clojure :exclude [get extend])` rather than
@@ -172,7 +173,7 @@ A ctx is a value: a map with fixed keys, no proxy, no service methods on it.
 | `:isolate` | the set of names this ctx declares a realm for (not inherited) |
 | `:store` | this ctx's own `{name → {:name :fiber :value :check}}` atom |
 | `:listeners` | this ctx's `{event-name → [listener …]}` atom |
-| `:base-url` | resolution base for a source resolver; the kernel carries it and never reads it — what it means, and whether the nearest non-nil value wins or boot passes one attribute, is the extension host's call; nil until `root`/`extend` supplies it |
+| `:base-url` | ordinary app metadata: the kernel carries it but never reads it and does not pass it to `:resolver` (the resolver receives the source only); an extension host that needs a base closes over it or reads it with `attr` |
 | `:resolver` | inherited key: resolves a keyword plugin source (§6). The kernel only calls it, and only when the source is a keyword |
 | `:runtimes` `:mounted` `:counter` `:pass` `:changes` | **inside `:kernel`**: plugin runtimes, mounted fibers in mount order, the uid allocator, the optimistic pass flag and its change set |
 
@@ -201,8 +202,9 @@ enforces it.
 
 `extend` and `isolate` copy: a parent is never mutated (beyond the `:children`
 entry), extra keys are merged (the kernel reads `:name` directly and
-`:base-url`/`:resolver` as inherited keys — nearest non-nil up the chain, no
-realm stop), and `isolate` names become this ctx's `:isolate` set, which is the
+`:resolver` as an inherited key through `attr` — nearest non-nil up the chain,
+no realm stop; other keys are app metadata), and `isolate` names become this
+ctx's `:isolate` set, which is the
 names *declared here*: a child does not inherit the set, so the lookup walk
 passes through the realm and stops at the ctx that declared it. A second
 `isolate` for the same name is a deeper boundary, not a redefinition: the inner
@@ -315,7 +317,7 @@ UI").
 
 The full port needed the epoch to *drop* a stale `_reload` that lost a race on
 another thread. The light kernel has one owner thread and one pass flag (§8), so
-a provider change runs one synchronous pass that a second thread cannot split:
+a provider change runs one synchronous pass and a nested change cannot split it:
 
 1. a change (provide, provider dispose, provider state crossing `:active`)
    appends its names to the pass's change set;
@@ -333,21 +335,23 @@ a provider change runs one synchronous pass that a second thread cannot split:
    remounts itself. That is true unconditionally because **the pass never runs
    reentrantly**: `plugin!`, `restart!`, `update!`, `dispose!`,
    `dispose-plugin!` and `dispose-subtree!` hold the pass flag for their whole
-   body and drain once at the end, so a mount's own `provide!` only records. A fiber is never a
-   candidate for its own pass: it is either not yet mounted or no longer
-   `:active`. Remounting replaces the fiber's `:mounted` entry in place, so the
-   listing's "fibers in mount order" is stable; only a fresh `plugin!` appends.
+   body and drain once at the end, so a mount's own `provide!` only records. A
+   fiber is never a candidate for its own pass: it is either not yet mounted or no
+   longer `:active`. Remounting replaces the fiber's `:mounted` entry in place,
+   so the listing's "fibers in mount order" is stable; only a fresh `plugin!`
+   appends.
 
 That replaces `notify!`, the epoch and the drain queue with one loop. The
 observable rule the app depends on survives: a dependent sees the new
 provider, and never a half-provided one.
 
-**The pass owns the pass.** §8 says mutations run on the owner thread, and the
-app marshals the structural ones. Append-only registrations (`provide!`, `on`,
-`effect`) can still arrive from another thread while the owner runs, and each is
-safe per operation. A fixpoint pass is not per-operation safe — two threads
-entering one would remount a fiber twice. So the kernel's single concurrency
-primitive is an optimistic pass flag:
+**The pass owns the pass.** §8 says every kernel mutation runs on the owner
+thread, so two threads never enter a pass at once by design. The pass flag is
+still needed for re-entry on that one thread: a plugin's `apply` or a disposer
+can call `provide!` or another mutator while the outer pass is running, and
+that nested call must record its change instead of starting a second pass over
+a half-torn-down fiber. The kernel's single concurrency primitive is therefore
+an optimistic pass flag:
 
 ```clojure
 (defn settle!
@@ -363,15 +367,15 @@ primitive is an optimistic pass flag:
 ```
 
 `provide!`, `dispose!` and the rest record into `:changes` and then call
-`settle!`. A caller that loses the flag returns immediately — its change is in
-the set, and the owner's last round or its retry picks it up. The trailing
-`when` closes the window the six-line version left open: a change recorded
-between the last round's snapshot and the flag reset would otherwise sit until
+`settle!`. A nested caller that finds the flag held returns immediately — its
+change is in the set, and the outer pass's next round or trailing drain picks
+it up. The trailing `when` closes the window between the last round's snapshot
+and the flag reset: a change recorded between rounds would otherwise sit until
 some *other* `settle!`, so `settle!` returning could not mean "nothing pending"
-and `docs/architecture.md`'s "the boundary is also the drain" would be false. The
-invariant now is: **when `settle!` returns and no other thread owns the pass,
-`:changes` is empty.** A change that lands while another thread owns the flag
-is that owner's, which is the "late, never corrupting" rule below.
+and `docs/architecture.md`'s "the boundary is also the drain" would be false.
+The invariant now is: **when `settle!` returns on the owner thread, `:changes`
+is empty.** The flag is not a cross-thread lock; a foreign thread marshals
+through the app's submission point and never calls the kernel directly.
 `compare-and-set!` on an atom is available on all three hosts (checked on bb
 and Jolt), so the primitive is portable, and it is still eight lines rather
 than a queue and an awaitable.
@@ -516,8 +520,9 @@ are the accessor:
   is a snapshot, not a provider swap. A hook that provides a *new* name is a
   normal provider-set change (dependents reload at the next `settle!`); the
   name the plugin already holds cannot be re-provided
-  (`:srce/duplicate-service`), so a hook updates the value it owns and
-  replacing a service is `restart!`.
+  (`:srce/duplicate-service`), so an in-place hook cannot replace the provided
+  value — it may mutate state it holds (for example an atom-backed value);
+  replacing a provided service is `restart!`.
 
 The disposal axes stay distinct, as in the full port: the **fiber**
 (`dispose!`), the **effect** (its disposer), the **ctx subtree**
@@ -718,7 +723,8 @@ claim, checked after a successful `apply` against the fiber's `:provides`
 (a plugin may provide conditionally, so it is not a failure), which is what
 keeps the `--dump-config` card honest instead of aspirational. `:update` is
 the opt-in for `update!` (§4): without it a config change is `restart!`, and
-the hook is what a plugin declares when its service can absorb one.
+the hook is what a plugin declares when its state can absorb one (it cannot
+replace the provided value; §4).
 
 | Cordis | srce |
 |---|---|
@@ -793,27 +799,24 @@ transition can be entered from the TUI thread, a `spawn`ed tool thread, the
 loop, or a socket reader. The full port answered with a drain-owner thread and
 an awaitable queue. The light kernel answers with a rule:
 
-- **The kernel has no lock; the pass has a flag.** Every mutation runs on the
-  thread that owns the root ctx. The exception is the class of mutations that
-  only *append*: `provide!`, `on`/`once` and `effect` on an `:active` or
-  `:starting` fiber touch an atom or the effect vector, so a foreign-thread
-  call is *safe but late*, never corrupting — it records and returns, and the
-  owner's next
-  `settle!` (or the turn boundary) applies it. Everything that runs plugin code
-  — `plugin!`, `restart!`, `update!`, `dispose!`, `dispose-plugin!`,
-  `dispose-subtree!` — stays on the owner thread: a disposer may re-enter the kernel, and a
-  concurrent pass could otherwise remount a dependent mid-teardown. That is the
-  whole distinction; "safe but late" is not a licence for `dispose!`.
+- **The kernel has no lock; the pass has a flag.** Every kernel mutation —
+  mounts (`plugin!`, `restart!`, `update!`), disposals (`dispose!`,
+  `dispose-plugin!`, `dispose-subtree!`), registrations (`provide!`, `on`,
+  `once`, `effect`) and `settle!` — runs on the thread that owns the root ctx.
+  There is no cross-thread exception: `provide!` may run dependents
+  synchronously (`poke!`), and `on`/`once`/`effect` append to the fiber's
+  effect list that disposal unwinds, so a foreign-thread call could settle
+  plugin code or race an unwind. The pass flag is only a re-entry guard on the
+  owner stack (§3), not a lock: a disposer may re-enter the kernel, and a
+  nested mutation records instead of starting a second pass.
 - **The app marshals.** Plugin work, reloads and approvals are submitted to the
-  loop; a tool thread that must mutate the kernel asks the loop to do it. This
-  is app policy, recorded in `docs/architecture.md`, and
-  `kmet.app.test-submit-guard` holds it: the six calls that run plugin code
+  loop; any thread that must mutate or register on the kernel asks the loop to
+  do it. This is app policy, recorded in `docs/architecture.md`, and
+  `kmet.app.test-submit-guard` holds the structural calls that run plugin code
   (`plugin!`, `restart!`, `update!`, `dispose!`, `dispose-plugin!`,
-  `dispose-subtree!`)
-  have a ledger of the owner-side call sites, each with a written reason, and
-  the tool layer, the mode rows and the UI must contain none. The drain is the
-  loop's `:agent-settled` boundary (`kmet.app.runtime/boundary!`, one at a time
-  per root) — landed at 10b.
+  `dispose-subtree!`) to an owner-side ledger. The drain is the loop's
+  `:agent-settled` boundary (`kmet.app.runtime/boundary!`, one at a time per
+  root) — landed at 10b.
 - **No awaitable, no `drain-await`.** `dispose!` and `plugin!` are synchronous,
   so there is nothing in flight to drain. The turn-boundary quiesce is the
   loop's own awaitable (`:agents`' `when-idle`), not a kernel primitive.
@@ -925,7 +928,7 @@ The conformance suite is written from §3–§8 and this table's `keep` rows.
 | `ctx.isolate(name, label?)` | `srce/isolate` (no label) | keep |
 | `ctx.intercept(name, config)` | — | deferred |
 | `ctx.root` | `:kernel` (shared state), no root ctx pointer | keep (shape differs) |
-| `ctx.baseUrl` | `:base-url` | keep |
+| `ctx.baseUrl` | `:base-url` (metadata only; the kernel never reads it) | keep (shape differs) |
 | `ctx.events` / `.logger` / `.reflect` / `.registry` | `:listeners` / `:logger` service / `provider` / `:runtimes` | keep |
 | `ctx.fiber` | `:fiber` | keep |
 | `Context.is` | `srce/ctx?` | keep |
@@ -1030,8 +1033,9 @@ The conformance suite is written from §3–§8 and this table's `keep` rows.
 
 ## 12. Gates
 
-- 70 contract tests (270 assertions) — one per bullet in §2–§8 that can fail,
-  one per `keep` row of §11, table-driven where the rows are uniform. The behaviors: realm
+- 75 tests (287 assertions) — 72 contract tests, one per bullet in §2–§8 that
+  can fail, one per `keep` row of §11, table-driven where the rows are uniform,
+  plus the 3 guard tests below. The contract behaviors: realm
   resolution and the boundary, including two **siblings** under one realm
   providing the same name (nearest visible wins, no throw — §3); duplicate
   provider in one realm path; `check`; inject required/optional and the
@@ -1049,9 +1053,12 @@ The conformance suite is written from §3–§8 and this table's `keep` rows.
   delivery instead of mid-setup, a disposed fiber ignores its late setup, and
   only the marker is asynchronous — a bare promise, a keyword and a bad handle
   each fail the mount as `:srce/bad-effect`);
-  `dispose-plugin!` ends every fiber and drops the runtime; `:failed` on a
-  throwing `apply` unwinds the effects it registered and frees the names it
-  provided, with dependents `:pending`; `{:in ancestor}` providing into a
+  `dispose-plugin!` ends every fiber and drops the runtime; a runtime is keyed
+  by the resolved source, so keyword aliases share it and lookup/disposal resolve
+  the same way; a reload logs its teardown report (`:error` for failed labels,
+  `:warn` for in-flight `:undoing`); `:failed` on a throwing `apply` unwinds the
+  effects it registered and frees the names it provided, with dependents
+  `:pending`; `{:in ancestor}` providing into a
   scope the fiber does not own, visible to a sibling and gone with the fiber;
   listener order, `once`, `:filter`, a throwing listener, `{:data}` riding a
   registration and reported by `collect-all!` (including through `once`),
@@ -1100,7 +1107,7 @@ The conformance suite is written from §3–§8 and this table's `keep` rows.
 | `(:tools ctx)` through `ILookup` | not ported. `srce/get` is explicit; destructuring and `contains?` stay honest about nil |
 | One provider per name: realm-level or visibility-level | visibility (per ctx store + the walk). A realm-level store is Cordis's shape: it needs a realm-key symbol table (the labels §10 defers) and makes a sibling provider throw mid-tree. Two siblings may provide the same name — `isolate` is how a subtree gets its own |
 | `bail` in the kernel or in the app | settled at landing 2: **the kernel**, and `collect-last`/`collect-all`/`boundary` with it. With `{:data …}` on a registration no mode needs an app concept (the owner is opaque kernel data), so all six folds sit with the table they walk — Cordis's cut. The app keeps the vocabulary and the owner value |
-| Whether the thread rule needs an assertion in the kernel | no — a portable thread identity does not exist on all three hosts; the app's guard test asserts the submission instead. §8 distinguishes append-only mutations (late-safe) from ones that run plugin code |
+| Whether the thread rule needs an assertion in the kernel | no — a portable thread identity does not exist on all three hosts; the app marshals and its guard test asserts the submission instead. §8 makes every kernel mutation owner-thread only |
 | `:config` validator: fn, or a schema map | fn. malli compiles to a fn; the profile layer composes. It runs per mount, raw config in, resolved config out |
 | `:name` on a plugin: keyword or symbol | keyword, with the var path as `:source`. Required — there is no fn name to fall back to |
 | What `dispose!` on the root fiber does | disposes (unwinds every root effect); the app remounts. No implicit restart — a restart after dispose is `plugin!` again |

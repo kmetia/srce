@@ -244,6 +244,29 @@
       (is (= 3 @applied) "the UI went away: still active as optional"))
     (is (= :active (:state @f)))))
 
+(deftest a-reload-logs-teardown-failures-and-undoing
+  (let [[r calls] (kernel)
+        pending (promise)
+        f (srce/plugin! r {:name :probe/reload-teardown
+                           :inject {:ui :optional}
+                           :apply (fn [c _]
+                                    (srce/effect c
+                                                 (fn [] (fn [] (throw (ex-info "boom" {}))))
+                                                 :probe/reload-fail)
+                                    (srce/effect c (fn [] (fn [] pending))
+                                                 :probe/reload-pending)
+                                    nil)})
+        data (fn [level msg]
+               (some (fn [[l m d]]
+                       (when (and (= l level) (= m msg)) d))
+                     @calls))]
+    (srce/provide! r :ui :tk)
+    (is (= :active (:state @f)))
+    (is (= [:probe/reload-pending]
+           (:effects (data :warn "reload left in-flight teardown"))))
+    (is (= [:probe/reload-fail]
+           (:effects (data :error "reload teardown failed"))))))
+
 (deftest normalize-inject-forms
   (is (= {} (srce/normalize-inject nil)))
   (is (= {:tools nil} (srce/normalize-inject [:tools])))
@@ -312,6 +335,22 @@
     (srce/dispose! f2)
     (is (not (srce/runtime? r #'demo-plugin)))
     (is (empty? (srce/runtimes r)))))
+
+(deftest a-runtime-is-keyed-by-the-resolved-source
+  (let [r (srce/root {:resolver (fn [k]
+                                  (when (#{:alias/one :alias/two} k)
+                                    #'demo-plugin))})
+        f (srce/plugin! r :alias/one)]
+    (is (= :active (:state @f)))
+    (is (srce/runtime? r :alias/one))
+    (is (srce/runtime? r :alias/two)
+        "two keywords resolving to one var share a runtime")
+    (is (srce/runtime? r #'demo-plugin))
+    (is (= 1 (count (srce/runtimes r))))
+    (let [{:keys [disposed]} (srce/dispose-plugin! r :alias/two)]
+      (is (= 1 disposed))
+      (is (= :disposed (:state @f)))
+      (is (empty? (srce/runtimes r))))))
 
 (deftest restart-allocates-a-new-fiber
   (let [[r] (kernel)

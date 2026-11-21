@@ -1,11 +1,10 @@
 (ns kmet.srce.fiber
   "Mounting, the refresh pass, the disposal axes, and plugin runtimes.
 
-   Every mutation that runs plugin code stays on the thread that owns the root;
-   the one concurrency primitive is the optimistic pass flag in the shared
-   :kernel map. A mutation that only appends (provide!, on, effect) is safe but
-   late from a foreign thread; it records and the owner's next `settle!` applies
-   it."
+   The kernel has no lock: every mutation runs on the thread that owns the root,
+   and a foreign thread marshals through the app's submission point. The one
+   concurrency primitive is the optimistic pass flag in the shared :kernel map,
+   which keeps a nested mutation on the owner stack from running a second pass."
   (:require [kmet.srce.ctx :as ctx]
             [kmet.srce.event :as event]))
 
@@ -108,14 +107,29 @@
     plugin))
 
 (defn- resolve-plugin
-  "The validated plugin map for SOURCE: a map as-is, a var dereferenced, a
-   keyword through the :resolver."
+  "Resolve SOURCE to `[resolved-key plugin]`: a map or var is its own key, a
+   keyword is resolved through the :resolver, and the plugin map is validated
+   (a var is dereferenced)."
   [ctx source]
   (let [resolved (if (map? source)
                    source
-                   (let [value (plugin-source source (ctx/attr ctx :resolver))]
-                     (if (var? value) @value value)))]
-    (validate-plugin! resolved)))
+                   (plugin-source source (ctx/attr ctx :resolver)))
+        plugin (validate-plugin! (if (var? resolved) @resolved resolved))]
+    [resolved plugin]))
+
+(defn- source-key
+  "The runtime identity of SOURCE from CTX: a map is its own key, and a var
+   or keyword resolves like a mount. An unresolved keyword falls back to
+   itself so a lookup is nil rather than a throw."
+  [ctx source]
+  (if (map? source)
+    source
+    (try
+      (plugin-source source (ctx/attr ctx :resolver))
+      (catch Throwable t
+        (if (= :srce/bad-source (:type (ex-data t)))
+          source
+          (throw t))))))
 
 ;; ── runtimes ──────────────────────────────────────────────────────────────
 
@@ -124,10 +138,16 @@
   [ctx]
   @(:runtimes (:kernel ctx)))
 
+(defn- find-runtime
+  "The runtime whose :source equals KEY, or nil."
+  [ctx key]
+  (some (fn [rt] (when (= key (:source rt)) rt)) (runtimes ctx)))
+
 (defn runtime
-  "The runtime for SOURCE, or nil."
+  "The runtime for SOURCE, or nil. SOURCE resolves like a mount — a keyword
+   through CTX's :resolver — so aliases resolving to one source share a runtime."
   [ctx source]
-  (some (fn [rt] (when (= source (:source rt)) rt)) (runtimes ctx)))
+  (find-runtime ctx (source-key ctx source)))
 
 (defn runtime?
   "Is a runtime mounted for this source?"
@@ -135,10 +155,11 @@
   (some? (runtime ctx source)))
 
 (defn- runtime-for!
-  [ctx source plugin]
-  (or (runtime ctx source)
+  "Find or create the runtime for RESOLVED, a resolved source key."
+  [ctx resolved plugin]
+  (or (find-runtime ctx resolved)
       (let [rt {:name (:name plugin)
-                :source source
+                :source resolved
                 :config (:config plugin)
                 :fibers (atom [])}]
         (swap! (:runtimes (:kernel ctx)) conj rt)
@@ -276,13 +297,31 @@
       (ctx/record-change! ctx provides))
     unwound))
 
+(defn- log-reload-teardown!
+  "Log a reload's teardown report through :logger: failed disposers are
+   summarized with their labels (each was also logged as it threw), and an
+   in-flight handle the pass cannot await is reported by label."
+  [ctx fiber {:keys [failed undoing]}]
+  (when (seq failed)
+    (ctx/log! ctx :error "reload teardown failed"
+              {:plugin (:name @fiber)
+               :effects (mapv :label failed)}))
+  (when (seq undoing)
+    (ctx/log! ctx :warn "reload left in-flight teardown"
+              {:plugin (:name @fiber)
+               :effects (mapv :label undoing)}))
+  nil)
+
 (defn- reload!
-  "The pass's remount: same fiber, same uid, config re-validated."
+  "The pass's remount: same fiber, same uid, config re-validated. A teardown
+   failure or handed-back promise is logged through :logger, since a reload has
+   no caller to report it to."
   [fiber epoch]
-  (swap! fiber assoc :epoch epoch)
-  (set-state! fiber :pending)
-  (unload! fiber)
-  (activate! fiber))
+  (let [ctx (:ctx @fiber)]
+    (swap! fiber assoc :epoch epoch)
+    (set-state! fiber :pending)
+    (log-reload-teardown! ctx fiber (unload! fiber))
+    (activate! fiber)))
 
 (defn- advance!
   "Decide a `:starting` fiber once its setup settled. A fiber already `:disposed`
@@ -380,9 +419,10 @@
 (declare settle!)
 
 (defn- run-owned!
-  "Run F while holding the pass flag, so plugin code that mutates only records,
-   then drain once at the end. Without the flag F runs as-is: its change is
-   late, never corrupting."
+  "Run F on the owner thread while holding the pass flag, so a nested mutation
+   records instead of starting a second pass, then drain once at the end.
+   Without the flag — a nested mutation inside the owner's own pass — F runs
+   as-is and the outer drain picks up its change."
   [ctx f]
   (let [pass (:pass (:kernel ctx))]
     (if (compare-and-set! pass nil :running)
@@ -395,14 +435,14 @@
 
 (defn settle!
   "Run any pending provider change to a fixpoint, and advance every `:starting`
-   fiber whose setup handle has settled. Idempotent; the app calls it at the
-   turn boundary and after every cross-thread submission. When it returns and no
-   other thread owns the pass, :changes is empty.
+   fiber whose setup handle has settled. Idempotent; the app calls it on the
+   owner thread at the turn boundary and after every cross-thread submission.
+   When it returns, :changes is empty.
 
    Answers `{:rounds n}` for the fixpoint rounds *this* call ran; a call that
-   loses the pass to another thread runs none and answers `{:rounds 0}` — its
-   change is that owner's, not lost. A mutator's own drain is a settle of its
-   own, so the rounds it needs are not in a later explicit call's count."
+   finds another pass running runs none and answers `{:rounds 0}` — its change
+   belongs to that pass's owner. A mutator's own drain is a settle of its own,
+   so the rounds it needs are not in a later explicit call's count."
   [ctx]
   (let [{:keys [pass changes]} (:kernel ctx)]
     (loop [rounds 0]
@@ -417,8 +457,9 @@
           {:rounds rounds})))))
 
 (defn- poke!
-  "Apply a recorded change now unless a pass is already running; a nested or
-   foreign change belongs to the running pass's owner."
+  "Apply a recorded change now unless a pass is already running; on the owner
+   thread this makes a direct registration synchronous, while a nested change
+   belongs to the running pass's owner."
   [ctx]
   (when (nil? @(:pass (:kernel ctx)))
     (settle! ctx))
@@ -428,17 +469,18 @@
 
 (defn provide!
   "Register VALUE as NAME in CTX's scope: CTX's own store, or the store of
-   `(:in opts)` — an ancestor, which is how a plugin mounted at the root
-   shares a service with its siblings while the provider's lifetime stays the
-   plugin's fiber (the entry is an effect of CTX, and the record names CTX's
-   fiber). Throws :srce/duplicate-service when the name is already held on the
-   way up from the target scope (an entry held by a non-active fiber still
-   occupies its name). Returns a single-shot disposer."
+   `:in` — an ancestor, which is how a plugin mounted at the root shares a
+   service with its siblings while the provider's lifetime stays the plugin's
+   fiber (the entry is an effect of CTX, and the record names CTX's fiber).
+   OPTIONS may carry :in and :check. Throws :srce/duplicate-service when the
+   name is already held on the way up from the target scope (an entry held by
+   a non-active fiber still occupies its name). Returns a single-shot
+   disposer."
   ([ctx name value]
    (provide! ctx name value nil))
-  ([ctx name value opts]
+  ([ctx name value {:keys [in check]}]
    (let [fiber (:fiber ctx)
-         target (or (:in opts) ctx)]
+         target (or in ctx)]
      (ctx/assert-active! fiber)
      (when (ctx/provider target name)
        (throw (ex-info (str "service " name " is already provided in this realm path")
@@ -448,7 +490,7 @@
                    (swap! (:store target) assoc name {:name name
                                                       :fiber fiber
                                                       :value value
-                                                      :check (:check opts)})
+                                                      :check check})
                    (swap! fiber update :provides conj name)
                    (ctx/record-change! ctx [name])
                    (event/emit! ctx :srce/service {:name name :value value})
@@ -473,14 +515,14 @@
   ([ctx source]
    (plugin! ctx source nil))
   ([ctx source config]
-   (let [plugin (resolve-plugin ctx source)]
+   (let [[resolved plugin] (resolve-plugin ctx source)]
      (ctx/assert-active! (:fiber ctx))
      (run-owned!
       ctx
       (fn []
         (let [fiber (atom nil)
               fctx (ctx/mount-ctx ctx (:name plugin) fiber)
-              rt (runtime-for! ctx source plugin)]
+              rt (runtime-for! ctx resolved plugin)]
           (reset! fiber {:uid (ctx/next-uid! ctx)
                          :source source
                          :plugin plugin
@@ -592,8 +634,9 @@
    value it resolved until its own reload. A hook that provides a *new* name is
    a normal provider-set change, so the drain reloads dependents; the name the
    plugin already provides is not re-provided (that would be
-   `:srce/duplicate-service`), so a hook updates the value it owns — replacing
-   a service is `restart!`.
+   `:srce/duplicate-service`), so an in-place hook cannot replace the provided
+   value — it may mutate state it holds (for example an atom-backed value);
+   replacing a provided service is `restart!`.
 
    The hook runs under `run-owned!`, so its registrations are drained once at
    the end, like any other mutator's."
@@ -616,8 +659,9 @@
              (throw t))))))))
 
 (defn dispose-plugin!
-  "Dispose every fiber of SOURCE, in one pass; the last one drops the runtime.
-   Answers the aggregate of the disposals (`dispose!`'s shape)."
+  "Dispose every fiber of SOURCE, resolving a keyword through CTX's :resolver;
+   the last fiber drops the runtime. Answers the aggregate of the disposals
+   (`dispose!`'s shape)."
   [ctx source]
   (run-owned!
    ctx

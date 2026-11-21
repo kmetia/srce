@@ -69,8 +69,8 @@
 (defn root
   "A root ctx. It is a value, not a process singleton: everything root-owned
    lives in its :kernel map, and two roots never see each other. META is merged
-   as-is (:base-url, :resolver, …); the kernel reads the resolver only when a
-   plugin source is a keyword."
+   as-is as app metadata (:resolver is the one key the kernel reads, when a
+   plugin source is a keyword)."
   ([] (root {}))
   ([meta]
    (let [fiber (atom nil)
@@ -140,7 +140,7 @@
 
 (defn attr
   "The nearest non-nil value of K on the ctx chain, with no realm stop — the
-   walk for keys the app defines and the kernel carries (:base-url, :resolver)."
+   walk for keys the app defines and the kernel carries (:resolver)."
   [ctx k]
   (loop [c ctx]
     (when c
@@ -195,8 +195,8 @@
         (recur (:parent c) acc (into blocked (:isolate c)))))))
 
 (defn record-change!
-  "Record NAMES as changed in the shared kernel, for the next pass. Appending is
-   per-operation safe, so a foreign thread may call this."
+  "Record NAMES as changed in the shared kernel, for the next pass. Called on
+   the owner thread while mutating."
   [ctx names]
   (let [names (if (coll? names) names [names])]
     (when (seq names)

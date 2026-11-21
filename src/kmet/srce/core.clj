@@ -52,7 +52,7 @@
 
 (def attr
   "The nearest non-nil K on the ctx chain, with no realm stop — the walk for
-   keys the app carries (:base-url, :resolver, an app-owned queue)."
+   keys the app carries (:resolver, an app-owned queue)."
   ctx/attr)
 
 ;; ── services ──────────────────────────────────────────────────────────────
@@ -71,7 +71,8 @@
   ctx/services)
 
 (def provide!
-  "Register VALUE as NAME for the current ctx's realm; returns a disposer."
+  "Register VALUE as NAME for the current ctx's realm; options may carry :in
+   (an ancestor scope) and :check. Returns a disposer."
   fiber/provide!)
 
 (def log!
@@ -126,7 +127,8 @@
   fiber/inject!)
 
 (def runtime
-  "The runtime for SOURCE, or nil."
+  "The runtime for SOURCE, or nil; a keyword resolves through the ctx's
+   :resolver."
   fiber/runtime)
 
 (def runtime?
@@ -157,12 +159,14 @@
 (def update!
   "Change FIBER's config in place (same fiber, same uid) through the plugin's
    `:update` — `(fn [ctx old-config new-config] …)`; refuses without one. A
-   throw unwinds what the hook registered. Dependents keep their resolved value
-   until their own reload."
+   throw unwinds what the hook registered. The hook cannot replace a value the
+   fiber already provides; dependents keep their resolved value until their own
+   reload."
   fiber/update!)
 
 (def dispose-plugin!
-  "Dispose every fiber of SOURCE; answers the aggregate of the disposals."
+  "Dispose every fiber of SOURCE (a keyword resolves through the ctx's :resolver);
+   answers the aggregate of the disposals."
   fiber/dispose-plugin!)
 
 (def dispose-subtree!
@@ -215,7 +219,8 @@
   event/invoke!)
 
 (def listeners
-  "The resolved listener list for NAME from CTX, in dispatch order."
+  "The resolved listener list for NAME from CTX, in dispatch order; options may
+   carry :filter."
   event/listeners)
 
 (def event-names
@@ -223,9 +228,9 @@
   event/names)
 
 (def validate-plugin!
-  "Check a plugin map and return it with `:inject` normalized; throws
-   `:srce/bad-plugin`. Public because `defplugin` expands to it, so a macro a
-   sandboxed caller uses must reach public API only."
+  "Check a plugin map and return it; throws `:srce/bad-plugin`. Public
+   because `defplugin` expands to it, so a macro a sandboxed caller uses must
+   reach public API only."
   fiber/validate-plugin!)
 
 ;; ── plugins as data ───────────────────────────────────────────────────────

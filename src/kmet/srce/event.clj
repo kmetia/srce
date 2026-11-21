@@ -36,15 +36,14 @@
    to each listener's own ctx. `:data` is whatever the registration attached
    (`{:data x}` on `on`) — opaque to the kernel, and what `collect-all!` reports
    beside a result so a caller can attribute a contribution."
-  [ctx name opts]
-  (let [keep? (:filter opts)]
-    (loop [c ctx acc []]
-      (if-not c
-        acc
-        (recur (:parent c)
-               (into acc (for [{:keys [f data]} (get @(:listeners c) name)
-                               :when (or (nil? keep?) (keep? c))]
-                           {:ctx c :f f :data data})))))))
+  [ctx name {:keys [filter]}]
+  (loop [c ctx acc []]
+    (if-not c
+      acc
+      (recur (:parent c)
+             (into acc (for [{:keys [f data]} (get @(:listeners c) name)
+                             :when (or (nil? filter) (filter c))]
+                         {:ctx c :f f :data data}))))))
 
 (defn invoke!
   "Call LISTENER with EVENT and return its value; a throw is logged and reads as
@@ -63,8 +62,8 @@
    dispatch order. Listener results are ignored."
   ([ctx name event]
    (emit! ctx name event nil))
-  ([ctx name event opts]
-   (doseq [{:keys [f]} (listeners ctx name opts)]
+  ([ctx name event {:keys [filter]}]
+   (doseq [{:keys [f]} (listeners ctx name {:filter filter})]
      (invoke! ctx name f event))
    nil))
 
@@ -75,8 +74,8 @@
    opinion returns nil."
   ([ctx name event]
    (bail! ctx name event nil))
-  ([ctx name event opts]
-   (loop [ls (seq (listeners ctx name opts))]
+  ([ctx name event {:keys [filter]}]
+   (loop [ls (seq (listeners ctx name {:filter filter}))]
      (when ls
        (let [{:keys [f]} (first ls)]
          (if-some [result (invoke! ctx name f event)]
@@ -90,11 +89,11 @@
    outermost listener's value is the answer. Nil when nothing listens."
   ([ctx name event]
    (waterfall! ctx name event nil))
-  ([ctx name event opts]
+  ([ctx name event {:keys [filter]}]
    (letfn [(step [ls]
              (when-let [{:keys [f]} (first ls)]
                (invoke! ctx name (fn [event] (f event #(step (next ls)))) event)))]
-     (step (seq (listeners ctx name opts))))))
+     (step (seq (listeners ctx name {:filter filter}))))))
 
 (defn collect-last!
   "Run every listener in dispatch order and return the LAST non-nil result, nil
@@ -102,12 +101,12 @@
    tree navigation reads (a later `:cancel` or `:summary` overrides an earlier
    one), as opposed to `bail!`'s first."
   ([ctx name event] (collect-last! ctx name event nil))
-  ([ctx name event opts]
+  ([ctx name event {:keys [filter]}]
    (reduce (fn [acc {f :f}]
              (let [result (invoke! ctx name f event)]
                (if (some? result) result acc)))
            nil
-           (listeners ctx name opts))))
+           (listeners ctx name {:filter filter}))))
 
 (defn collect-all!
   "Run every listener and return every non-nil result as `[[data result] …]`, in
@@ -116,12 +115,12 @@
    registration that produced it, so a caller applies a contribution under the
    owner that made it."
   ([ctx name event] (collect-all! ctx name event nil))
-  ([ctx name event opts]
+  ([ctx name event {:keys [filter]}]
    (into []
          (keep (fn [{:keys [f data]}]
                  (when-some [result (invoke! ctx name f event)]
                    [data result])))
-         (listeners ctx name opts))))
+         (listeners ctx name {:filter filter}))))
 
 (defn boundary!
   "Dispatch EVENT as a boundary: each listener receives EVENT merged with the
@@ -130,12 +129,12 @@
    protocol, where `waterfall!` is the call protocol). Returns the accumulated
    map, or nil when no listener returned one."
   ([ctx name event] (boundary! ctx name event nil))
-  ([ctx name event opts]
+  ([ctx name event {:keys [filter]}]
    (reduce (fn [acc {f :f}]
              (let [result (invoke! ctx name f (if acc (merge event acc) event))]
                (if (map? result) (merge acc result) acc)))
            nil
-           (listeners ctx name opts))))
+           (listeners ctx name {:filter filter}))))
 
 (defn on
   "Register F as a listener for NAME on CTX, carrying OPTIONS as the
@@ -166,9 +165,9 @@
    The registration is disposed before F runs, so the data survives to the one
    delivery it gets."
   ([ctx name f] (once ctx name nil f))
-  ([ctx name opts f]
+  ([ctx name {:keys [data]} f]
    (let [dispose (atom nil)
-         d (on ctx name opts (fn [event] (@dispose) (f event)))]
+         d (on ctx name {:data data} (fn [event] (@dispose) (f event)))]
      (reset! dispose d)
      d)))
 
